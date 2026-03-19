@@ -30,6 +30,8 @@ import org.scion.jpan.internal.paths.ControlServiceGrpc;
 import org.scion.jpan.internal.paths.DaemonServiceGrpc;
 import org.scion.jpan.internal.paths.PathServiceRpc;
 import org.scion.jpan.internal.paths.Segments;
+import org.scion.jpan.internal.snap.SnapControlClient;
+import org.scion.jpan.internal.snap.SnapDataPlane;
 import org.scion.jpan.internal.util.Config;
 import org.scion.jpan.internal.util.IPHelper;
 import org.slf4j.Logger;
@@ -60,6 +62,7 @@ public class ScionService {
   private final ControlServiceGrpc controlService;
   private final PathServiceRpc pathService;
   private final DaemonServiceGrpc daemonService;
+  private final SnapDataPlane snapDataPlane;
 
   private final boolean minimizeRequests;
   private Thread shutdownHook;
@@ -84,6 +87,7 @@ public class ScionService {
       daemonService = DaemonServiceGrpc.create(addressOrHost);
       controlService = null;
       pathService = null;
+      snapDataPlane = null;
       try {
         localAS = ScionBootstrapper.fromDaemon(daemonService);
       } catch (RuntimeException e) {
@@ -97,6 +101,7 @@ public class ScionService {
       daemonService = null;
       controlService = null;
       pathService = PathServiceRpc.create(localAS);
+      snapDataPlane = initializeSnapDataPlaneIfEnabled();
     } else {
       LOG.info("Bootstrapping with control service: mode={} target={}", mode.name(), addressOrHost);
       if (mode == Mode.BOOTSTRAP_VIA_DNS) {
@@ -111,6 +116,7 @@ public class ScionService {
       daemonService = null;
       controlService = ControlServiceGrpc.create(localAS);
       pathService = null;
+      snapDataPlane = null;
     }
     shutdownHook = addShutdownHook();
     try {
@@ -134,6 +140,26 @@ public class ScionService {
     if (start) {
       Shim.install();
     }
+  }
+
+  private SnapDataPlane initializeSnapDataPlaneIfEnabled() {
+    if (!Config.preferSnapUnderlay()) {
+      return null;
+    }
+    String snapControlEndpoint = SnapControlEndpointResolver.resolve(this);
+    if (snapControlEndpoint == null || snapControlEndpoint.isEmpty()) {
+      throw new ScionRuntimeException(
+          "SNAP mode is enabled but no SNAP control endpoint is available");
+    }
+    SnapControlClient snapClient = new SnapControlClient(snapControlEndpoint);
+    SnapDataPlane dataPlane = snapClient.getDataPlaneAddress();
+    localAS.setSnapFirstHopAddress(IPHelper.toString(dataPlane.getAddress()));
+    LOG.info(
+        "SNAP mode enabled: control={} dataplane={} snap_tun_control={}",
+        snapControlEndpoint,
+        dataPlane.getAddress(),
+        dataPlane.getSnapTunControlAddress());
+    return dataPlane;
   }
 
   /**
@@ -381,6 +407,9 @@ public class ScionService {
         localAS.getBorderRouters().stream()
             .map(LocalAS.BorderRouter::getInternalAddress)
             .collect(Collectors.toList());
+    if (interfaces.isEmpty() && preferSnapUnderlay() && snapDataPlane != null) {
+      interfaces = Collections.singletonList(snapDataPlane.getAddress());
+    }
     return NatMapping.createMapping(channel, interfaces);
   }
 
@@ -389,7 +418,26 @@ public class ScionService {
   }
 
   InetSocketAddress getBorderRouterAddress(int interfaceID) {
-    return localAS.getBorderRouterAddress(interfaceID);
+    try {
+      return localAS.getBorderRouterAddress(interfaceID);
+    } catch (ScionRuntimeException e) {
+      if (preferSnapUnderlay() && snapDataPlane != null && localAS.getBorderRouters().isEmpty()) {
+        return snapDataPlane.getAddress();
+      }
+      throw e;
+    }
+  }
+
+  List<LocalAS.SnapNode> getSnapNodes() {
+    return localAS.getSnapNodes();
+  }
+
+  boolean preferSnapUnderlay() {
+    return Config.preferSnapUnderlay();
+  }
+
+  SnapDataPlane getSnapDataPlane() {
+    return snapDataPlane;
   }
 
   ControlServiceGrpc getControlServiceConnection() {
